@@ -1,6 +1,6 @@
 # Immich sync + JPEG XL conversion for Fossify Gallery (fork) — design
 
-Status: draft for approval · 2026-12-10
+Status: approved · 2026-12-10
 
 ## 1. Intent
 
@@ -47,16 +47,16 @@ The point is to keep only space-efficient JXL copies, on both the phone and the 
 | Deletes | Trash both ways: phone delete → Immich trash; Immich trash → Gallery recycle bin. Replacing an original after conversion is **not** a delete |
 | Removal from an Immich album | Does not touch the phone; only trash or delete propagates |
 | Server version | Immich ≥ 3.4.0 (JXL support). Checked on login; older servers are refused with a message |
-| Server login | **OPEN: see §11.** The change feed refuses API keys, so the choice is between a login session and an API key with polling |
+| Server login | Both: session login (change feed) **or** API key (album polling); see §11 |
 
 ## 4. Approaches considered
 
-1. **Change feed** (proposed; depends on §11). Server changes come from `POST /sync/stream` + `/sync/ack`, filtered locally to the linked albums. **These endpoints require a login session; in v3.4.0 they refuse API keys** (`sync.service.ts`: "Sync endpoints cannot be used with API keys"). Phone changes come from the existing MediaStore content trigger plus a periodic rescan of the chosen folders.
+1. **Change feed** (used with session login, §11). Server changes come from `POST /sync/stream` + `/sync/ack`, filtered locally to the linked albums. **These endpoints require a login session; in v3.4.0 they refuse API keys** (`sync.service.ts`: "Sync endpoints cannot be used with API keys"). Phone changes come from the existing MediaStore content trigger plus a periodic rescan of the chosen folders.
    - *For:* incremental. It reports **trash** (an `AssetsV2` upsert with `deletedAt` set), **permanent delete** (`AssetDeleteV1`) and **album removal** (`AlbumToAssetDeleteV1`) as different events, which the delete rules need. That trash arrives as `deletedAt` is read from the schema and still has to be confirmed on a live server.
    - *Against:* the feed is account-wide, so the client filters it, and its schema varies with the server version.
-2. **Polling album listings** (`GET /albums/{id}`) diffed against a local table.
+2. **Polling album contents** diffed against a local table. In v3.4.0 `AlbumResponseDto` no longer contains its assets, so polling uses `POST /search/metadata {albumIds:[id], withDeleted:true, updatedAfter}`, which returns `isTrashed` and `checksum` per asset and makes the polling incremental.
    - *For:* simple.
-   - *Against:* an asset that disappears could be trashed or merely removed from the album, so every disappearance needs an extra lookup. It rescans everything on every run. This approach works with a plain API key. A trashed asset can be told apart from an album removal with `GET /assets/{id}` (`isTrashed` / `deletedAt`, or 404 if gone). Kept as the **fallback** if the feed proves unreliable, or if the user prefers API-key-only access (§11).
+   - *Against:* an asset that disappears could be trashed or merely removed from the album, so every disappearance needs an extra lookup. It rescans everything on every run. This approach works with a plain API key. A trashed asset can be told apart from an album removal with `GET /assets/{id}` (`isTrashed` / `deletedAt`, or 404 if gone). Used with API-key login (§11), and as the fallback if the feed proves unreliable.
 3. **Gallery converts, the official Immich app uploads.**
    - *Rejected:* nothing guarantees conversion finishes before upload, there is no two-way sync, and it needs two apps.
 
@@ -219,9 +219,11 @@ DISCOVERED → HASHED(original sha1)
 - **Official Immich app:** if it also backs up the same folders, originals reach the server before conversion and are then never converted, because they are already on the server. The settings screen warns about this, and the user should exclude those folders in the Immich app.
 - **Battery and time:** lossy JXL encoding of large images on the phone is CPU-heavy, which is why the charging-only option exists.
 
-## 11. Open question for the user
+## 11. Login (decided: both)
 
-How the app logs in to Immich (the change feed refuses API keys in v3.4.0):
+The user chose to support **both** login methods, picked on the server settings screen:
 
-- **A. Log in with email and password** (proposed). This is what the official Immich app does. The app exchanges the credentials once for a session token, stores the token encrypted and **does not keep the password**. The session appears in Immich under *Account → Sessions* and can be revoked there. This enables the incremental change feed (approach 1).
-- **B. API key only.** Scoped and revocable, but the change feed is unavailable, so two-way sync uses album polling (approach 2). Simpler, but it re-reads each linked album every run and needs one extra request per disappeared asset.
+- **Session login (email + password).** Credentials are exchanged once via `/auth/login` for a session token. The token is stored encrypted under an Android Keystore key; the password is never stored. Server-side remote changes come from the change feed (approach 1). If the session expires or is revoked, the app asks the user to log in again.
+- **API key.** The key is stored encrypted under the Keystore. Server-side remote changes come from album polling (approach 2). The key needs permissions for assets, albums and trash; the settings screen lists the exact set.
+
+Both sit behind one `RemoteChangeSource` interface (`StreamChangeSource`, `PollingChangeSource`) that emits the same events (asset added to linked album, asset trashed, asset restored, asset permanently deleted, album removal ignored). Everything after that point — the state machine, downloads, trash handling and the guards — is shared. Phase 3 builds polling first, because the spike can test it with either login method, then the stream source.
